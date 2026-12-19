@@ -1,62 +1,98 @@
 import type { PGlite } from "@electric-sql/pglite";
 import { pglitePackets } from "./pglite-protocol.js";
 
+// Sticky regexes match at lastIndex without slicing the input string.
+// The original used sql.slice(at).match(/^.../i) which allocated a substring
+// and re-dispatched the regex at every character position.
+const dollarQuotePattern = /\$(?:[a-z_][a-z_0-9]*)?\$/iy;
+const wordPattern = /[a-z_][a-z_0-9$]*/iy;
+
+const CHAR_DQ = 34;
+const CHAR_DOLLAR = 36;
+const CHAR_SQ = 39;
+const CHAR_LPAREN = 40;
+const CHAR_RPAREN = 41;
+const CHAR_ASTERISK = 42;
+const CHAR_DASH = 45;
+const CHAR_SLASH = 47;
+const CHAR_SEMICOLON = 59;
+const CHAR_BACKSLASH = 92;
+const CHAR_UNDERSCORE = 95;
+const CHAR_a = 97;
+const CHAR_e = 101;
+const CHAR_z = 122;
+
 // Recognize SQL keywords only outside quoted strings/identifiers and comments.
 export function pgliteTokens(sql: string): { word: string; depth: number; literal?: boolean }[] {
   const result: { word: string; depth: number; literal?: boolean }[] = [];
   let depth = 0;
-  for (let at = 0; at < sql.length; ) {
-    if (sql.startsWith("--", at)) {
+  const length = sql.length;
+  for (let at = 0; at < length; ) {
+    const code = sql.charCodeAt(at);
+    // Line comment: --
+    if (code === CHAR_DASH && sql.charCodeAt(at + 1) === CHAR_DASH) {
       const end = sql.indexOf("\n", at);
-      at = end < 0 ? sql.length : end + 1;
+      at = end < 0 ? length : end + 1;
       continue;
     }
-    if (sql.startsWith("/*", at)) {
+    // Block comment: /* ... */ with nesting
+    if (code === CHAR_SLASH && sql.charCodeAt(at + 1) === CHAR_ASTERISK) {
       let nesting = 1;
       at += 2;
-      while (at < sql.length && nesting) {
-        if (sql.startsWith("/*", at)) {
+      while (at < length && nesting) {
+        const current = sql.charCodeAt(at);
+        if (current === CHAR_SLASH && sql.charCodeAt(at + 1) === CHAR_ASTERISK) {
           nesting++;
           at += 2;
-        } else if (sql.startsWith("*/", at)) {
+        } else if (current === CHAR_ASTERISK && sql.charCodeAt(at + 1) === CHAR_SLASH) {
           nesting--;
           at += 2;
         } else at++;
       }
       continue;
     }
-    const quote = sql[at];
-    if (quote === "'" || quote === '"') {
-      const escapes = quote === "'" && sql[at - 1]?.toUpperCase() === "E";
+    // Quoted string or identifier: '...' or "..."
+    if (code === CHAR_SQ || code === CHAR_DQ) {
+      const escapes = code === CHAR_SQ && at > 0 && (sql.charCodeAt(at - 1) | 32) === CHAR_e;
       const begin = ++at;
-      while (at < sql.length) {
-        if (escapes && sql[at] === "\\") {
+      while (at < length) {
+        const current = sql.charCodeAt(at);
+        if (escapes && current === CHAR_BACKSLASH) {
           at += 2;
           continue;
         }
-        if (sql[at++] === quote) {
-          if (sql[at] === quote) at++;
+        at++;
+        if (current === code) {
+          if (sql.charCodeAt(at) === code) at++;
           else break;
         }
       }
       result.push({ word: sql.slice(begin, at - 1).toUpperCase(), depth, literal: true });
       continue;
     }
-    const dollar = sql.slice(at).match(/^\$(?:[a-z_][a-z_0-9]*)?\$/i)?.[0];
-    if (dollar) {
-      const end = sql.indexOf(dollar, at + dollar.length);
-      at = end < 0 ? sql.length : end + dollar.length;
-      continue;
+    // Dollar-quoted string: $$...$$ or $tag$...$tag$
+    if (code === CHAR_DOLLAR) {
+      dollarQuotePattern.lastIndex = at;
+      const dollar = dollarQuotePattern.exec(sql)?.[0];
+      if (dollar) {
+        const end = sql.indexOf(dollar, at + dollar.length);
+        at = end < 0 ? length : end + dollar.length;
+        continue;
+      }
     }
-    const word = sql.slice(at).match(/^[a-z_][a-z_0-9$]*/i)?.[0];
-    if (word) {
-      result.push({ word: word.toUpperCase(), depth });
-      at += word.length;
-      continue;
+    // Word: [a-zA-Z_][a-zA-Z_0-9$]*
+    if (code === CHAR_UNDERSCORE || ((code | 32) >= CHAR_a && (code | 32) <= CHAR_z)) {
+      wordPattern.lastIndex = at;
+      const word = wordPattern.exec(sql)?.[0];
+      if (word) {
+        result.push({ word: word.toUpperCase(), depth });
+        at += word.length;
+        continue;
+      }
     }
-    if (sql[at] === "(") depth++;
-    if (sql[at] === ")") depth--;
-    if (sql[at] === ";") result.push({ word: ";", depth });
+    if (code === CHAR_LPAREN) depth++;
+    else if (code === CHAR_RPAREN) depth--;
+    else if (code === CHAR_SEMICOLON) result.push({ word: ";", depth });
     at++;
   }
   return result;
